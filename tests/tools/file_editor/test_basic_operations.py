@@ -1008,3 +1008,43 @@ def test_str_replace_preserves_crlf_line_endings(tmp_path):
     FileEditor()(command="str_replace", path=str(path), old_str="two", new_str="TWO")
 
     assert path.read_bytes() == b"one\r\nTWO\r\nthree\r\n"
+
+
+@pytest.mark.parametrize(
+    ("original", "old_str", "new_str"),
+    [
+        (b"a = 1\r\nb = 2\r\n", "a = 1\nb = 2\n", "single_line"),
+        (b"a = 1\r\nb = 2\r\n", "a = 1\nb = 2\n", ""),
+        (b"a = 1\nb = 2\n", "a = 1\n", "a = 1\r\n"),
+    ],
+    ids=["crlf-to-single-line", "crlf-to-empty", "lf-to-crlf-first-line"],
+)
+def test_undo_edit_restores_original_line_endings(tmp_path, original, old_str, new_str):
+    path = tmp_path / "config.py"
+    path.write_bytes(original)
+    editor = FileEditor()
+    editor(command="str_replace", path=str(path), old_str=old_str, new_str=new_str)
+
+    result = editor(command="undo_edit", path=str(path))
+
+    assert path.read_bytes() == original
+    assert result.new_content == "a = 1\nb = 2\n"
+
+
+def test_repeated_undo_edit_restores_crlf_after_line_breaks_were_removed(tmp_path):
+    path = tmp_path / "config.py"
+    path.write_bytes(b"a = 1\r\nb = 2\r\n")
+    editor = FileEditor()
+    editor(
+        command="str_replace",
+        path=str(path),
+        old_str="a = 1\nb = 2\n",
+        new_str="single_line",
+    )
+    editor(command="insert", path=str(path), insert_line=1, new_str="second_line")
+
+    editor(command="undo_edit", path=str(path))
+    assert path.read_bytes() == b"single_line"
+
+    editor(command="undo_edit", path=str(path))
+    assert path.read_bytes() == b"a = 1\r\nb = 2\r\n"

@@ -58,6 +58,13 @@ def _uses_crlf(path: Path) -> bool:
         return f.readline().endswith(b"\r\n")
 
 
+def _with_line_endings_of(path: Path, text: str) -> str:
+    """Return newline-normalized text with the line endings the file uses."""
+    if "\r\n" not in text and _uses_crlf(path):
+        return text.replace("\n", "\r\n")
+    return text
+
+
 def _occurrence_starts(text: str, needle: str) -> list[int]:
     """Every start offset where ``needle`` occurs in ``text``, overlaps included.
 
@@ -143,7 +150,9 @@ class FileEditor:
             if file_text is None:
                 raise EditorToolParameterMissingError(command, "file_text")
             self.write_file(_path, file_text)
-            self._history_manager.add_history(_path, file_text)
+            self._history_manager.add_history(
+                _path, _with_line_endings_of(_path, file_text)
+            )
             return FileEditorObservation.from_text(
                 text=f"File created successfully at: {_path}",
                 command=command,
@@ -267,11 +276,13 @@ class FileEditor:
             file_content[:idx] + new_str + file_content[idx + len(matched_text) :]
         )
 
+        history_text = _with_line_endings_of(path, file_content)
+
         # Write the new content to the file
         self.write_file(path, new_file_content)
 
         # Save the content to history
-        self._history_manager.add_history(path, file_content)
+        self._history_manager.add_history(path, history_text)
 
         # Create a snippet of the edited section
         start_line = max(0, replacement_line - SNIPPET_CONTEXT_WINDOW)
@@ -479,7 +490,13 @@ class FileEditor:
         return [self._format_directory_entry(path, entry) for entry in visible_entries]
 
     @with_encoding
-    def write_file(self, path: Path, file_text: str, encoding: str = "utf-8") -> None:
+    def write_file(
+        self,
+        path: Path,
+        file_text: str,
+        encoding: str = "utf-8",
+        newline: str | None = None,
+    ) -> None:
         """
         Write the content of a file to a given path; raise a ToolError if an
         error occurs.
@@ -489,14 +506,18 @@ class FileEditor:
             file_text: Content to write to the file
             encoding: The encoding to use when writing the file (auto-detected by
                 decorator)
+            newline: Newline translation as in `open`; by default an existing
+                file keeps its line endings
         """
         self.validate_file(path)
         try:
-            self._atomic_write(path, file_text, encoding)
+            self._atomic_write(path, file_text, encoding, newline)
         except Exception as e:
             raise ToolError(f"Ran into {e} while trying to write to {path}") from None
 
-    def _atomic_write(self, path: Path, file_text: str, encoding: str) -> None:
+    def _atomic_write(
+        self, path: Path, file_text: str, encoding: str, newline: str | None = None
+    ) -> None:
         """Write file_text to path atomically, never leaving a truncated file.
 
         The content is written to a temporary file in the same directory which is
@@ -520,7 +541,8 @@ class FileEditor:
             encoding = default
 
         # file_text uses "\n", as read_file returns it; keep a CRLF file CRLF.
-        newline = "\r\n" if path.exists() and _uses_crlf(path) else None
+        if newline is None and path.exists() and _uses_crlf(path):
+            newline = "\r\n"
         with self._temp_file(path, file_text, encoding, newline) as tmp_path:
             # Preserve the original file's permission bits when it already exists.
             if path.exists():
@@ -617,6 +639,8 @@ class FileEditor:
                 new_lines.append(line)
                 history_lines.append(line)
 
+        file_text = "".join(history_lines)
+        history_text = _with_line_endings_of(path, file_text)
         self.write_file(path, "".join(new_lines))
 
         # Read just the snippet range
@@ -627,9 +651,7 @@ class FileEditor:
         )
         snippet = self.read_file(path, start_line=start_line + 1, end_line=end_line)
 
-        # Save history - we already have the lines in memory
-        file_text = "".join(history_lines)
-        self._history_manager.add_history(path, file_text)
+        self._history_manager.add_history(path, history_text)
 
         # Read new content for result
         new_file_text = self.read_file(path)
@@ -712,11 +734,12 @@ class FileEditor:
         Implement the undo_edit command.
         """
         current_text = self.read_file(path)
-        old_text = self._history_manager.pop_last_history(path)
-        if old_text is None:
+        history_text = self._history_manager.pop_last_history(path)
+        if history_text is None:
             raise ToolError(f"No edit history found for {path}.")
 
-        self.write_file(path, old_text)
+        self.write_file(path, history_text, newline="")
+        old_text = history_text.replace("\r\n", "\n")
 
         return FileEditorObservation.from_text(
             text=(
